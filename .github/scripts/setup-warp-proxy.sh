@@ -52,7 +52,7 @@ try_wireproxy() {
   local priv_key pub_key addr_v4 mtu ep_ip port wp_pid
   priv_key="$(awk -F' = ' '/^PrivateKey =/{print $2; exit}' "${WORK_DIR}/wgcf-profile.conf")"
   pub_key="$(awk -F' = ' '/^PublicKey =/{print $2; exit}' "${WORK_DIR}/wgcf-profile.conf")"
-  addr_v4="$(awk -F' = ' '/^Address = [0-9]+\./{print $2; exit}' "${WORK_DIR}/wgcf-profile.conf")"
+  addr_v4="$(grep -E '^Address = ' "${WORK_DIR}/wgcf-profile.conf" | grep -oE '[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+/[0-9]+' | head -n1)"
   mtu="$(awk -F' = ' '/^MTU =/{print $2; exit}' "${WORK_DIR}/wgcf-profile.conf")"
   ep_ip="$(getent ahostsv4 engage.cloudflareclient.com | awk 'NR==1{print $1}')"
   ep_ip="${ep_ip:-162.159.192.1}"
