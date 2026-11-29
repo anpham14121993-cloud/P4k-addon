@@ -13,6 +13,6 @@ HF_ENDPOINT = "https://huggingface.co"
 
 # Cloudflare Cron Triggers:
 # - :00 và :30: dispatch sync-realtime (30m/lần) + crawl (:00 mỗi 1h)
-# - :10 và :40: dispatch match-hf (30m/lần, lùi sau sync-realtime 10 phút)
+# - Tạm tắt "10,40 * * * *" (match-hf) do Railway đang chặn 403 hàng loạt.
 [triggers]
-crons = ["0,30 * * * *", "10,40 * * * *"]
+crons = ["0,30 * * * *"]
