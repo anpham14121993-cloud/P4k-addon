@@ -66,6 +66,9 @@ jobs:
         uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: Khởi chạy Cloudflare WARP proxy [${{ matrix.label }}]
+        if: ${{ (github.event.inputs.scope || 'all') == 'all' || (github.event.inputs.scope || 'all') == matrix.type }}
+        run: bash .github/scripts/setup-warp-proxy.sh
       - name: Quét đối chiếu [${{ matrix.label }}] (${{ matrix.type }} shard ${{ matrix.shard }})
         if: ${{ (github.event.inputs.scope || 'all') == 'all' || (github.event.inputs.scope || 'all') == matrix.type }}
         shell: bash

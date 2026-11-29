@@ -51,6 +51,8 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: "24"
+      - name: Khởi chạy Cloudflare WARP proxy (IPv4-only)
+        run: bash .github/scripts/setup-warp-proxy.sh
       - name: Đối chiếu mã API -> link Hugging Face (Size + 32-byte verify)
         shell: bash
         env:

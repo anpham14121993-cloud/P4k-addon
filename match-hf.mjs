@@ -5,6 +5,7 @@
 import fs from "node:fs";
 import { tursoClient } from "./turso-http.mjs";
 import { setEnv, configuredResolvers, resolveDirectUrls } from "./core.mjs";
+import { createIpv4Fetch } from "./socks-fetch.mjs";
 
 if (!process.env.GITHUB_ACTIONS && fs.existsSync("/sdcard/Download/P4k/.env.turso")) {
   for (const line of fs.readFileSync("/sdcard/Download/P4k/.env.turso", "utf8").split(/\r?\n/)) {
@@ -57,9 +58,13 @@ const SHARD = (() => {
 })();
 const TARGET_IDS = [...new Set(String(getArg("ids", "") || "").split(",").map((s) => s.trim()).filter(Boolean))];
 const DIAG_URL = (process.env.P4K_DIAG_URL || "https://phim4k-addon.notthingp.workers.dev/_diag").replace(/\/$/, "");
+const SOCKS_PROXY = String(getArg("socks-proxy", process.env.P4K_SOCKS_PROXY || "") || "").trim();
+const FORCE_IPV4 = hasFlag("ipv4") || process.env.P4K_IPV4_ONLY === "1" || Boolean(SOCKS_PROXY);
+const railFetch = FORCE_IPV4 ? createIpv4Fetch(SOCKS_PROXY) : fetch;
+const SAME_IP_MODE = Boolean(SOCKS_PROXY || FORCE_IPV4);
 const ACTIVE_RESOLVERS = configuredResolvers();
 const USE_DIRECT_MINT = ACTIVE_RESOLVERS.length > 0;
-const ALLOW_DIAG_FALLBACK = !hasFlag("no-diag-fallback");
+const ALLOW_DIAG_FALLBACK = !SAME_IP_MODE && !hasFlag("no-diag-fallback");
 let directBlockedUntil = 0;
 let loggedDirectFallback = false;
 const HF_TOKENS = String(process.env.HF_TOKEN || "").split(",").map((s) => s.trim()).filter(Boolean);
@@ -145,14 +150,19 @@ async function resolveViaDiag(fid) {
   return { urls: [], errors: ["diag-empty"] };
 }
 
-/** Mint vé link dự phòng qua resolve bằng HMAC đã cấu hình (thử direct trước, bị 503 thì relay qua p4k-relay, rồi mới /_diag nếu thiếu secret). */
+/** Mint vé link dự phòng qua cùng transport IPv4/WARP với bước tải Railway (để mint IP === play IP). */
 async function resolveRailwayUrls(fid) {
   let errors = [];
   if (USE_DIRECT_MINT) {
     if (Date.now() >= directBlockedUntil) {
-      const res = await resolveDirectUrls(fid, { timeoutMs: 10000, viaRelay: false });
-      if (res.urls.length) return { urls: res.urls, errors: [] };
-      errors = res.errors;
+      const attempts = SAME_IP_MODE ? 2 : 1;
+      for (let i = 0; i < attempts; i++) {
+        const res = await resolveDirectUrls(fid, { timeoutMs: 10000, viaRelay: false, fetchFn: railFetch });
+        if (res.urls.length) return { urls: res.urls, errors: [] };
+        errors = [...errors, ...res.errors];
+        if (i === 0 && attempts > 1) await new Promise((r) => setTimeout(r, 400));
+      }
+      if (SAME_IP_MODE) return { urls: [], errors };
       if (errors.some((e) => /HTTP503/.test(e))) {
         directBlockedUntil = Date.now() + 120_000;
         if (!loggedDirectFallback) {
@@ -175,7 +185,7 @@ async function resolveRailwayUrls(fid) {
 
 /** Đọc một dải byte từ Railway (tránh follow redirect ngầm) và trích tổng kích thước stream. */
 async function fetchRailwayRange(url, start, len) {
-  const res = await fetch(url, {
+  const res = await railFetch(url, {
     headers: { "User-Agent": UA["User-Agent"], Range: `bytes=${start}-${start + len - 1}` },
     redirect: "manual",
     signal: AbortSignal.timeout(15000),
@@ -396,10 +406,11 @@ async function main() {
   const deadline = t0 + BUDGET_MS;
   const mode = NEW_ONLY ? "new-only" : (HOT_ONLY ? "hot-only" : "full");
   console.log(`=== MATCH-HF START | mode=${mode} type=${TARGET_TYPE} shard=${SHARD.index}/${SHARD.total} dryRun=${DRY_RUN} limit=${LIMIT} conc=${CONCURRENCY} budget=${Math.round(BUDGET_MS / 1000)}s cooldown=${COOLDOWN_MS / 3600000}h ===`);
+  const transport = SOCKS_PROXY ? "socks5-ipv4" : (FORCE_IPV4 ? "direct-ipv4" : "default");
   console.log(
     USE_DIRECT_MINT
-      ? `[MINT] mode=github-direct resolvers=${ACTIVE_RESOLVERS.join(",")} diagFallback=${ALLOW_DIAG_FALLBACK}`
-      : `[MINT] mode=cf-worker-diag (thiếu P4K_HMAC_SVPC/P4K_HMAC_SVATV)`
+      ? `[MINT] mode=github-direct resolvers=${ACTIVE_RESOLVERS.join(",")} transport=${transport} diagFallback=${ALLOW_DIAG_FALLBACK}`
+      : `[MINT] mode=cf-worker-diag transport=${transport} (thiếu P4K_HMAC_SVPC/P4K_HMAC_SVATV)`
   );
 
   if (!DRY_RUN) await ensureSchema();

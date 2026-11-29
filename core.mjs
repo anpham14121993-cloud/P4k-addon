@@ -253,10 +253,10 @@ function sleep(ms) { return new Promise((r) => setTimeout(r, ms)); }
 
 function safeHostname(u) { try { return new URL(u).hostname; } catch { return "?"; } }
 
-async function fetchWithTimeout(url, init = {}, ms = UPSTREAM_TIMEOUT_MS) {
+async function fetchWithTimeout(url, init = {}, ms = UPSTREAM_TIMEOUT_MS, fetchFn = fetch) {
   const ctrl = new AbortController();
   const timer = setTimeout(() => ctrl.abort(), ms);
-  try { return await fetch(url, { ...init, signal: ctrl.signal }); }
+  try { return await (fetchFn || fetch)(url, { ...init, signal: ctrl.signal }); }
   finally { clearTimeout(timer); }
 }
 
@@ -2127,7 +2127,7 @@ export function configuredResolvers() {
 /**
  * Ký HMAC và gọi resolver trực tiếp (hoặc qua p4k-relay nếu viaRelay=true) để mint URL node.
  */
-export async function resolveDirectUrls(fileName, { timeoutMs = RESOLVE_TIMEOUT_MS, viaRelay = false } = {}) {
+export async function resolveDirectUrls(fileName, { timeoutMs = RESOLVE_TIMEOUT_MS, viaRelay = false, fetchFn = null } = {}) {
   const cfg = await fetchDynamicConfig();
   const hosts = resolverList(cfg);
   const urls = [];
@@ -2140,7 +2140,7 @@ export async function resolveDirectUrls(fileName, { timeoutMs = RESOLVE_TIMEOUT_
       const signed = await genVideoUrl(fileName, host, secret);
       const res = relay
         ? await fetchMirror(relay, signed, timeoutMs)
-        : await fetchWithTimeout(signed, { headers: { Accept: "application/json" } }, timeoutMs);
+        : await fetchWithTimeout(signed, { headers: { Accept: "application/json" } }, timeoutMs, fetchFn || fetch);
       const txt = await res.text().catch(() => "");
       if (!res.ok) {
         errors.push(`${hostName(host)}${relay ? "/relay" : ""}:HTTP${res.status}`);
