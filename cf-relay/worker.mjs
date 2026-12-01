@@ -3,11 +3,145 @@
 
 const DEFAULT_RELAY_SECRET = "p4k_sec_7a9f82d1e0b5c439";
 
-function jsonError(status, message) {
-  return new Response(JSON.stringify({ error: message }), {
+function jsonResp(obj, status = 200, extraHeaders = {}) {
+  return new Response(JSON.stringify(obj), {
     status,
-    headers: { "content-type": "application/json; charset=utf-8" },
+    headers: { "content-type": "application/json; charset=utf-8", ...extraHeaders },
   });
+}
+
+function jsonError(status, message) {
+  return jsonResp({ error: message }, status);
+}
+
+function parseTotalSize(status, contentRange, contentLength) {
+  const cr = String(contentRange || "");
+  if (cr.includes("/")) {
+    const n = Number(cr.split("/").pop().trim());
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  if (status === 200) {
+    const n = Number(String(contentLength || "").trim());
+    if (Number.isFinite(n) && n > 0) return n;
+  }
+  return 0;
+}
+
+function toBase64(u8) {
+  let bin = "";
+  for (let i = 0; i < u8.length; i++) bin += String.fromCharCode(u8[i]);
+  return btoa(bin);
+}
+
+async function handleProbeRail(request, target, host, colo) {
+  if (!/(^|\.)cryboiz\.workers\.dev$/i.test(host)) {
+    return jsonError(403, "host not allowed");
+  }
+  const railUa = request.headers.get("x-user-agent") || "Mozilla/5.0 (compatible; p4k-match/1.0)";
+  try {
+    const mintResp = await fetch(target, {
+      headers: { Accept: "application/json" },
+      redirect: "follow",
+    });
+    const mintBody = await mintResp.text();
+    if (!mintResp.ok) {
+      return jsonResp({
+        ok: false,
+        stage: "mint",
+        mintStatus: mintResp.status,
+        body: mintBody.slice(0, 200),
+        colo,
+      });
+    }
+
+    let mintUrl = "";
+    try {
+      mintUrl = String(JSON.parse(mintBody).url || "");
+    } catch {}
+    if (!mintUrl || /\/dmm_vo_cc\//.test(mintUrl)) {
+      return jsonResp({
+        ok: false,
+        stage: "mint",
+        mintStatus: mintResp.status,
+        body: mintBody.slice(0, 200),
+        colo,
+      });
+    }
+
+    let nodeHost = "";
+    try {
+      nodeHost = new URL(mintUrl).hostname;
+    } catch {}
+    if (!/(^|\.)up\.railway\.app$/i.test(nodeHost)) {
+      return jsonResp({
+        ok: false,
+        stage: "mint",
+        mintStatus: mintResp.status,
+        nodeHost,
+        body: "disallowed node host",
+        colo,
+      });
+    }
+
+    const r1 = await fetch(mintUrl, {
+      headers: { "User-Agent": railUa, Range: "bytes=0-31" },
+      redirect: "manual",
+    });
+    const totalSize = parseTotalSize(r1.status, r1.headers.get("content-range"), r1.headers.get("content-length"));
+    try { await r1.body?.cancel(); } catch {}
+
+    if ((r1.status !== 200 && r1.status !== 206) || totalSize <= 1024) {
+      return jsonResp({
+        ok: false,
+        stage: "rail",
+        mintStatus: mintResp.status,
+        railStatus: r1.status,
+        totalSize,
+        nodeHost,
+        colo,
+      });
+    }
+
+    const midOffset = totalSize > 4096 ? Math.floor(totalSize / 2) : 0;
+    const r2 = await fetch(mintUrl, {
+      headers: { "User-Agent": railUa, Range: `bytes=${midOffset}-${midOffset + 31}` },
+      redirect: "manual",
+    });
+    if (r2.status !== 200 && r2.status !== 206) {
+      try { await r2.body?.cancel(); } catch {}
+      return jsonResp({
+        ok: false,
+        stage: "mid",
+        mintStatus: mintResp.status,
+        railStatus: r1.status,
+        midStatus: r2.status,
+        totalSize,
+        nodeHost,
+        colo,
+      });
+    }
+
+    const bytes = new Uint8Array(await r2.arrayBuffer()).subarray(0, 32);
+    return jsonResp({
+      ok: bytes.length >= 16,
+      stage: bytes.length >= 16 ? "ok" : "mid",
+      mintStatus: mintResp.status,
+      railStatus: r1.status,
+      midStatus: r2.status,
+      totalSize,
+      midOffset,
+      midB64: toBase64(bytes),
+      nodeHost,
+      colo,
+    });
+  } catch (e) {
+    return jsonResp({
+      ok: false,
+      stage: "error",
+      error: String((e && e.message) || e).slice(0, 160),
+      colo,
+    });
+  }
 }
 
 export default {
@@ -29,6 +163,11 @@ export default {
       host = new URL(target).hostname;
     } catch {
       return jsonError(400, "bad url");
+    }
+
+    const colo = (request.cf && request.cf.colo) || "cf";
+    if (url.pathname === "/api/probe-rail") {
+      return handleProbeRail(request, target, host, colo);
     }
 
     if (!/(^|\.)cryboiz\.workers\.dev$/i.test(host) && host !== "api.phim4k.space") {
