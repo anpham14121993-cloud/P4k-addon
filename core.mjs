@@ -2125,6 +2125,26 @@ export function configuredResolvers() {
 }
 
 /**
+ * Ký URL resolver cho 1 file_id (ưu tiên svpc/cdnBase từ config động; KHÔNG trả ra secret).
+ */
+export async function signResolverUrls(fileName, { onlySvpc = false } = {}) {
+  const fn = String(fileName || "").trim();
+  if (!/^[A-Za-z0-9._-]{4,64}$/.test(fn)) return [];
+  const cfg = await fetchDynamicConfig();
+  const hosts = resolverList(cfg);
+  const out = [];
+  for (const host of hosts) {
+    const h = hostName(host);
+    if (onlySvpc && !/svpc/i.test(h)) continue;
+    const secret = secretForResolver(host);
+    if (!secret) continue;
+    const signed = await genVideoUrl(fn, host, secret);
+    out.push({ host: h, url: signed });
+  }
+  return out;
+}
+
+/**
  * Ký HMAC và gọi resolver trực tiếp (hoặc qua p4k-relay nếu viaRelay=true) để mint URL node.
  */
 export async function resolveDirectUrls(fileName, { timeoutMs = RESOLVE_TIMEOUT_MS, viaRelay = false, fetchFn = null } = {}) {

@@ -1,6 +1,15 @@
 // worker.mjs — entry Cloudflare Workers cho addon Phim4K (DB Turso + Streaming XOR Decryptor cho Hugging Face).
-import { setDb, setEnv, addon } from "./core.mjs";
+import { setDb, setEnv, addon, signResolverUrls } from "./core.mjs";
 import { tursoDb } from "./turso-db.mjs";
+
+function safeTokenEqual(a, b) {
+  const sa = String(a || "");
+  const sb = String(b || "");
+  if (!sa || !sb || sa.length !== sb.length) return false;
+  let diff = 0;
+  for (let i = 0; i < sa.length; i++) diff |= sa.charCodeAt(i) ^ sb.charCodeAt(i);
+  return diff === 0;
+}
 
 let ready = false;
 
@@ -318,7 +327,7 @@ function resolveHfUrl(urlObj) {
   }
 
   const parts = path.split("/").filter(Boolean);
-  const RESERVED = new Set(["manifest.json", "catalog", "meta", "stream", "_diag", "api-proxy"]);
+  const RESERVED = new Set(["manifest.json", "catalog", "meta", "stream", "_diag", "_sign-svpc", "api-proxy"]);
   if (parts.length === 0 || RESERVED.has(parts[0])) {
     return null;
   }
@@ -547,6 +556,56 @@ export default {
       } catch (e) {
         return new Response(JSON.stringify({ error: e.message }), { status: 502, headers: { "Content-Type": "application/json" } });
       }
+    }
+
+    // 1b. Ký URL resolver nội bộ cho app Match-HF (giữ nguyên bí mật trong Cloudflare, xác thực bằng TURSO_AUTH_TOKEN)
+    if (url.pathname === "/_sign-svpc") {
+      if (request.method !== "GET") {
+        return new Response(JSON.stringify({ ok: false, error: "method not allowed" }), {
+          status: 405,
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
+      }
+      const expectedTok = String(env.TURSO_AUTH_TOKEN || "").trim();
+      const authHeader = String(request.headers.get("Authorization") || "");
+      const providedTok = authHeader.startsWith("Bearer ") ? authHeader.slice(7).trim() : "";
+      if (!expectedTok || !safeTokenEqual(providedTok, expectedTok)) {
+        return new Response(JSON.stringify({ ok: false, error: "unauthorized" }), {
+          status: 401,
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
+      }
+      const fid = String(url.searchParams.get("fid") || "").trim();
+      if (!/^[A-Za-z0-9._-]{4,64}$/.test(fid)) {
+        return new Response(JSON.stringify({ ok: false, error: "invalid fid" }), {
+          status: 400,
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
+      }
+      if (!ready) {
+        setEnv(env);
+        setDb(tursoDb(env));
+        ready = true;
+      }
+      const onlySvpc = url.searchParams.get("only") === "svpc";
+      const urls = await signResolverUrls(fid, { onlySvpc });
+      if (!urls.length) {
+        return new Response(JSON.stringify({ ok: false, error: "no_signer_configured" }), {
+          status: 503,
+          headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+        });
+      }
+      return new Response(JSON.stringify({
+        ok: true,
+        fid,
+        host: urls[0].host,
+        url: urls[0].url,
+        urls,
+        ts: Math.floor(Date.now() / 1000),
+      }), {
+        status: 200,
+        headers: { "Content-Type": "application/json", "Cache-Control": "no-store" },
+      });
     }
 
     // 2. Giải mã & Stream trực tiếp file video từ Hugging Face (/hf/... hoặc /<user>/<repo>/<file> hoặc /?url=...)
