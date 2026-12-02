@@ -2043,6 +2043,11 @@ async function diagAll(request) {
     out.config = {
       cdnBase: String((cfg && cfg.cdnBase) || "").replace(/^https?:\/\//, ""),
       cdnFallback: String((cfg && cfg.cdnFallback) || "").replace(/^https?:\/\//, ""),
+      free1: String((cfg && cfg.free1) || "").replace(/^https?:\/\//, ""),
+      free2: String((cfg && cfg.free2) || "").replace(/^https?:\/\//, ""),
+      apiBase: String((cfg && cfg.apiBase) || "").replace(/^https?:\/\//, ""),
+      prefer: (cfg && cfg.prefer) || [],
+      signedHosts: (cfg && cfg.signedHosts) || [],
       dynMs: Date.now() - t0,
     };
   } catch (e) { out.configError = String(e.message || e).slice(0, 60); }
