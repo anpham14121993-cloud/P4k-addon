@@ -3,10 +3,25 @@ import fs from "fs";
 import { tursoClient } from "./turso-http.mjs";
 import { vnProxy, P4K_HEADERS } from "./vn-proxy.mjs";
 
-export const P4K_API_BASE = "https://api.phim4k.space/rest-api/v130/";
+export const P4K_API_BASE = process.env.P4K_API_BASE || "https://api.phim4k.space/rest-api/v130/";
 export const P4K_CF_PROXY_BASE = "https://phim4k-addon.notthingp.workers.dev/api-proxy/";
+export const P4K_WORKER_DIAG_URL = "https://phim4k-addon.notthingp.workers.dev/_diag";
 
 export const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
+
+function normalizeApiBase(raw) {
+  let s = String(raw || "").trim();
+  if (!s) return null;
+  if (!/^https?:\/\//i.test(s)) s = "https://" + s;
+  try {
+    const u = new URL(s);
+    if (u.protocol !== "https:") return null;
+    if (!/\/rest-api\/v\d+\/?$/i.test(u.pathname)) return null;
+    return u.origin + u.pathname.replace(/\/?$/, "/");
+  } catch {
+    return null;
+  }
+}
 
 export function loadTursoClient() {
   let dbUrl = process.env.TURSO_DATABASE_URL || "";
@@ -138,27 +153,114 @@ export function episodeInfo(seasonEntry, ep) {
   return { season, episode, episodeEnd };
 }
 
-export function createP4kApi() {
+export function createP4kApi(opts = {}) {
+  let apiBase = normalizeApiBase(opts.apiBase || process.env.P4K_API_BASE) || P4K_API_BASE;
   let globalCoolUntil = 0;
+  let diagChecked = false;
+  let lastError = null;
+
+  function setLastError(patch) {
+    lastError = { ...(lastError || {}), ...patch };
+    const parts = [];
+    if (lastError.direct) parts.push(`direct=${lastError.direct}`);
+    if (lastError.cfProxy) parts.push(`cf=${lastError.cfProxy}`);
+    if (lastError.vnProxy) parts.push(`proxy=${lastError.vnProxy}`);
+    lastError.summary = parts.join(" | ") || "không rõ nguyên nhân";
+  }
+
+  function formatLastError() {
+    return (lastError && lastError.summary) || "không rõ nguyên nhân";
+  }
+
+  async function refreshBaseFromDiag() {
+    if (diagChecked || process.env.P4K_API_BASE) return false;
+    diagChecked = true;
+    try {
+      const r = await fetch(P4K_WORKER_DIAG_URL, { signal: AbortSignal.timeout(6000) });
+      if (!r.ok) return false;
+      const j = await r.json().catch(() => null);
+      const nextBase = normalizeApiBase(j && j.config && j.config.apiBase);
+      if (nextBase && nextBase !== apiBase) {
+        console.log(`[API] Phát hiện apiBase mới từ _diag: ${nextBase} (thay cho ${apiBase})`);
+        apiBase = nextBase;
+        return true;
+      }
+    } catch {}
+    return false;
+  }
+
+  async function fetchManualFollow(url, maxHops = 3) {
+    let cur = url;
+    const visited = new Set([cur]);
+    for (let hop = 0; hop <= maxHops; hop++) {
+      const r = await fetch(cur, {
+        headers: P4K_HEADERS,
+        redirect: "manual",
+        signal: AbortSignal.timeout(10000),
+      });
+      if (r.status >= 300 && r.status < 400) {
+        const loc = r.headers.get("location") || "";
+        try { await r.body?.cancel(); } catch {}
+        if (!loc) return { ok: false, status: r.status, redirectLoop: false, txt: "" };
+        let resolved;
+        try { resolved = new URL(loc, cur).toString(); } catch { resolved = loc; }
+        if (resolved === cur || visited.has(resolved)) {
+          return { ok: false, status: r.status, redirectLoop: true, location: resolved, txt: "" };
+        }
+        visited.add(resolved);
+        cur = resolved;
+        continue;
+      }
+      const txt = await r.text();
+      return {
+        ok: r.ok,
+        status: r.status,
+        redirectLoop: false,
+        retryAfter: r.headers.get("retry-after") || "0",
+        txt,
+      };
+    }
+    return { ok: false, status: 308, redirectLoop: true, txt: "" };
+  }
 
   async function fetchViaCfProxy(url) {
+    if (!url.startsWith(apiBase)) return null;
     try {
-      const proxyUrl = url.replace(P4K_API_BASE, P4K_CF_PROXY_BASE);
+      const proxyUrl = P4K_CF_PROXY_BASE + url.slice(apiBase.length);
       const r = await fetch(proxyUrl, { signal: AbortSignal.timeout(12000) });
+      const text = await r.text();
       if (r.ok) {
-        const text = await r.text();
         if (!text.includes("Cloudflare")) {
           const data = JSON.parse(text);
           if (data && (Array.isArray(data) || typeof data === "object")) return data;
         }
+        setLastError({ cfProxy: `HTTP ${r.status} (Cloudflare block/challenge)` });
+      } else {
+        let msg = "";
+        try { msg = JSON.parse(text).error || ""; } catch { msg = text.slice(0, 80); }
+        const shortMsg = msg.includes("Too many redirects") ? "Too many redirects (308 loop)" : msg.slice(0, 60);
+        setLastError({ cfProxy: `HTTP ${r.status}${shortMsg ? " (" + shortMsg + ")" : ""}` });
       }
-    } catch {}
+    } catch (e) {
+      setLastError({ cfProxy: e.message || "lỗi mạng" });
+    }
+    return null;
+  }
+
+  async function tryVnProxy(url) {
+    const probeUrl = new URL("movies?page=1", apiBase).toString();
+    const data = await vnProxy.fetchJson(url, 1, { probeUrl });
+    if (data) return data;
+    setLastError({ vnProxy: vnProxy.lastFailReason || "không có proxy khả dụng" });
     return null;
   }
 
   async function fetchWithRetry(url, maxRetries = 3) {
+    lastError = { url, direct: null, cfProxy: null, vnProxy: null, summary: "" };
     if (vnProxy.activeProxy) {
-      const data = await vnProxy.fetchJson(url, maxRetries);
+      const data = await vnProxy.fetchJson(url, maxRetries, {
+        probeUrl: new URL("movies?page=1", apiBase).toString(),
+      });
       if (data) return data;
     }
 
@@ -168,30 +270,45 @@ export function createP4kApi() {
         await sleep(globalCoolUntil - now);
       }
       try {
-        const r = await fetch(url, { headers: P4K_HEADERS, signal: AbortSignal.timeout(10000) });
+        const r = await fetchManualFollow(url);
+        if (r.redirectLoop) {
+          setLastError({ direct: `HTTP ${r.status} (vòng lặp redirect về chính nó)` });
+          const cfData = await fetchViaCfProxy(url);
+          if (cfData) return cfData;
+          return tryVnProxy(url);
+        }
         if (r.status === 429) {
-          const ra = parseInt(r.headers.get("retry-after") || "0", 10);
+          setLastError({ direct: "HTTP 429 (rate limit)" });
+          const ra = parseInt(r.retryAfter || "0", 10);
           const coolMs = ra > 0 ? ra * 1000 : 15000;
           globalCoolUntil = Date.now() + coolMs;
           await sleep(coolMs);
           continue;
         }
         if (r.status === 403) {
+          setLastError({ direct: "HTTP 403 (WAF chặn)" });
           const cfData = await fetchViaCfProxy(url);
           if (cfData) return cfData;
-          return vnProxy.fetchJson(url, 2);
+          return tryVnProxy(url);
         }
         if (!r.ok) {
+          setLastError({ direct: `HTTP ${r.status}` });
           if (r.status >= 500) {
-            await sleep(1500 * (i + 1));
-            continue;
+            if (i < maxRetries - 1) {
+              await sleep(1200 * (i + 1));
+              continue;
+            }
+            const cfData = await fetchViaCfProxy(url);
+            if (cfData) return cfData;
+            return tryVnProxy(url);
           }
           const cfData = await fetchViaCfProxy(url);
           if (cfData) return cfData;
           return null;
         }
-        const txt = await r.text();
+        const txt = r.txt;
         if (txt.includes("rate limited") || txt.includes("Cloudflare")) {
+          setLastError({ direct: "Cloudflare challenge/rate-limit" });
           const cfData = await fetchViaCfProxy(url);
           if (cfData) return cfData;
           globalCoolUntil = Date.now() + 15000;
@@ -199,11 +316,12 @@ export function createP4kApi() {
           continue;
         }
         return JSON.parse(txt);
-      } catch {
+      } catch (e) {
+        setLastError({ direct: e.message || e.name || "lỗi kết nối" });
         const cfData = await fetchViaCfProxy(url);
         if (cfData) return cfData;
         if (i === maxRetries - 1) {
-          return vnProxy.fetchJson(url, 2);
+          return tryVnProxy(url);
         }
         await sleep(1500 * (i + 1));
       }
@@ -213,7 +331,7 @@ export function createP4kApi() {
 
   async function isTitleAliveOnApi(vId, mediaType) {
     const detailType = mediaType === "series" || mediaType === "tvseries" ? "tvseries" : "movie";
-    const d = await fetchWithRetry(`${P4K_API_BASE}single_details?type=${detailType}&id=${vId}`, 2);
+    const d = await fetchWithRetry(`${apiBase}single_details?type=${detailType}&id=${vId}`, 2);
     return !!(d && d.videos_id);
   }
 
@@ -228,9 +346,9 @@ export function createP4kApi() {
 
     for (let page = 1; page <= maxPages; page++) {
       const sep = endpoint.includes("?") ? "&" : "?";
-      const data = await fetchWithRetry(`${P4K_API_BASE}${endpoint}${sep}limit=${limit}&page=${page}`, 4);
+      const data = await fetchWithRetry(`${apiBase}${endpoint}${sep}limit=${limit}&page=${page}`, 4);
       if (!Array.isArray(data)) {
-        return { items, complete: false, errorPage: page, pagesFetched };
+        return { items, complete: false, errorPage: page, pagesFetched, lastError: formatLastError() };
       }
       pagesFetched++;
       if (data.length === 0) {
@@ -245,10 +363,18 @@ export function createP4kApi() {
       if (delayMs > 0) await sleep(delayMs);
     }
 
-    return { items, complete, errorPage: complete ? null : maxPages, pagesFetched };
+    return { items, complete, errorPage: complete ? null : maxPages, pagesFetched, lastError: null };
   }
 
-  return { fetchWithRetry, fetchFullCatalogList, isTitleAliveOnApi };
+  return {
+    getApiBase: () => apiBase,
+    refreshBaseFromDiag,
+    getLastError: () => lastError,
+    formatLastError,
+    fetchWithRetry,
+    fetchFullCatalogList,
+    isTitleAliveOnApi,
+  };
 }
 
 export class BatchCollector {

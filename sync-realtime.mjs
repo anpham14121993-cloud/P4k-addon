@@ -37,6 +37,8 @@ async function main() {
     duplicatesCleaned: 0,
     streamsInserted: 0,
   };
+  const apiErrors = [];
+  let page1OkCount = 0;
 
   for (const cat of [
     { name: "Phim lẻ (movies)", path: "movies?limit=24", latestPath: "latest_movies?limit=24", type: "movie" },
@@ -46,11 +48,28 @@ async function main() {
     const seenIds = new Set();
     const batchLiveIds = new Set();
     const batches = [];
+    let page1Failed = false;
 
     for (let page = 1; page <= PAGES; page++) {
-      const listUrl = `${P4K_API_BASE}${cat.path}&page=${page}`;
-      const list = await api.fetchWithRetry(listUrl);
-      if (!Array.isArray(list) || list.length === 0) {
+      let apiBase = api.getApiBase();
+      let list = await api.fetchWithRetry(`${apiBase}${cat.path}&page=${page}`);
+      if (list === null && page === 1 && (await api.refreshBaseFromDiag())) {
+        apiBase = api.getApiBase();
+        list = await api.fetchWithRetry(`${apiBase}${cat.path}&page=${page}`);
+      }
+      if (!Array.isArray(list)) {
+        const errSummary = api.formatLastError();
+        if (page === 1) {
+          page1Failed = true;
+          apiErrors.push({ category: cat.path, page, summary: errSummary });
+          console.error(`[LỖI API] [${cat.path}] Trang 1 thất bại: ${errSummary}`);
+        } else {
+          console.warn(`[CẢNH BÁO] [${cat.path}] Trang ${page} lỗi API (${errSummary}), dừng phân trang sớm.`);
+        }
+        break;
+      }
+      if (page === 1) page1OkCount++;
+      if (list.length === 0) {
         console.log(`Trang ${page} không có phim nào, kết thúc danh mục ${cat.path}.`);
         break;
       }
@@ -61,12 +80,17 @@ async function main() {
       batches.push({ tag: cat.path, page, list, isLatestFallback: false });
     }
 
-    const latestList = await api.fetchWithRetry(`${P4K_API_BASE}${cat.latestPath}&page=1`);
-    if (Array.isArray(latestList) && latestList.length > 0) {
-      for (const x of latestList) {
-        if (x && x.videos_id) batchLiveIds.add(Number(x.videos_id));
+    if (!page1Failed) {
+      const apiBase = api.getApiBase();
+      const latestList = await api.fetchWithRetry(`${apiBase}${cat.latestPath}&page=1`);
+      if (Array.isArray(latestList) && latestList.length > 0) {
+        for (const x of latestList) {
+          if (x && x.videos_id) batchLiveIds.add(Number(x.videos_id));
+        }
+        batches.push({ tag: cat.latestPath, page: 1, list: latestList, isLatestFallback: true });
+      } else if (latestList === null) {
+        console.warn(`[CẢNH BÁO] [${cat.latestPath}] Lỗi lấy trang 1: ${api.formatLastError()}`);
       }
-      batches.push({ tag: cat.latestPath, page: 1, list: latestList, isLatestFallback: true });
     }
 
     const isDeadOldIdFn = async (oldId, mediaType) => {
@@ -87,7 +111,7 @@ async function main() {
 
         await sleep(DELAY_MS);
         const detailType = cat.type === "movie" ? "movie" : "tvseries";
-        const detailUrl = `${P4K_API_BASE}single_details?type=${detailType}&id=${vId}`;
+        const detailUrl = `${api.getApiBase()}single_details?type=${detailType}&id=${vId}`;
         const d = await api.fetchWithRetry(detailUrl);
         if (!d || !d.videos_id) {
           console.warn(`  [${vId}] Không lấy được chi tiết, bỏ qua.`);
@@ -112,16 +136,22 @@ async function main() {
     }
   }
 
-  if (!DRY_RUN) {
+  const allCategoriesFailed = apiErrors.length > 0 && page1OkCount === 0;
+  if (!DRY_RUN && apiErrors.length === 0) {
     await collector.add({
       sql: "INSERT OR REPLACE INTO meta (key, val) VALUES ('sync_realtime_at', ?)",
       args: [String(Date.now())],
     });
+  } else if (apiErrors.length > 0) {
+    console.warn("[LƯU Ý] Không cập nhật mốc sync_realtime_at vì API upstream bị lỗi.");
   }
 
   await collector.flush();
 
   const elapsed = Math.round((Date.now() - startTime) / 1000);
+  const errDesc = apiErrors.length
+    ? apiErrors.map((e) => `${e.category} -> ${e.summary}`).join("; ")
+    : "Không có";
   console.log("\n============================ TỔNG KẾT ĐỒNG BỘ ============================");
   console.log(`Thời gian thực thi: ${elapsed}s`);
   console.log(`Phim đã đồng bộ mới/cập nhật: ${stats.titlesSynced}`);
@@ -129,7 +159,15 @@ async function main() {
   console.log(`Bản ghi cũ trùng lặp đã dọn (Smart Merge): ${stats.duplicatesCleaned}`);
   console.log(`Tổng luồng stream/tập đã nạp: ${stats.streamsInserted}`);
   console.log(`Tổng câu lệnh SQL thực thi: ${collector.totalFlushed}`);
+  console.log(`Lỗi API upstream: ${errDesc}`);
   console.log("============================================================================");
+
+  if (allCategoriesFailed) {
+    throw new Error(`API Phim4K không khả dụng (${errDesc})`);
+  }
+  if (apiErrors.length > 0) {
+    throw new Error(`Đồng bộ thiếu danh mục do lỗi API (${errDesc})`);
+  }
 }
 
 main().catch((e) => {

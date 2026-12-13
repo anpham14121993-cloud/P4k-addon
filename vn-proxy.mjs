@@ -18,6 +18,10 @@ export class VNProxyManager {
     this.activeProxy = process.env.VN_PROXY || null;
     this.cachedList = [];
     this.deadProxies = new Set();
+    this.lastProbeFailedAt = 0;
+    this.probeCooldownMs = Math.max(0, parseInt(process.env.P4K_VN_PROXY_COOLDOWN_MS || "180000", 10) || 180000);
+    this.lastFailReason = "";
+    this.probeInFlight = null;
   }
 
   async loadProxies(forceRefresh = false) {
@@ -73,66 +77,86 @@ export class VNProxyManager {
     return this.cachedList;
   }
 
-  async findWorkingProxy() {
-    let list = await this.loadProxies();
-    if (!list.length) {
-      console.warn("[Proxy VN] Danh sách proxy trống!");
+  async findWorkingProxy(probeUrl = "https://api.phim4k.space/rest-api/v130/movies?page=1") {
+    if (this.probeInFlight) return this.probeInFlight;
+    if (this.lastProbeFailedAt && Date.now() - this.lastProbeFailedAt < this.probeCooldownMs) {
       return null;
     }
 
-    let candidates = list.filter(p => !this.deadProxies.has(p));
-    if (candidates.length === 0) {
-      this.deadProxies.clear();
-      candidates = list.slice();
-    }
+    this.probeInFlight = (async () => {
+      let list = await this.loadProxies();
+      if (!list.length) {
+        this.lastProbeFailedAt = Date.now();
+        this.lastFailReason = "danh sách proxy VN trống";
+        console.warn("[Proxy VN] Danh sách proxy trống!");
+        return null;
+      }
 
-    // Ưu tiên SOCKS5 > HTTP/HTTPS > SOCKS4, chỉ thử tối đa 25 proxy nhanh nhất để không treo runner
-    candidates.sort((a, b) => {
-      const score = (p) => p.startsWith("socks5://") ? 2 : (p.startsWith("http") ? 1 : 0);
-      return score(b) - score(a);
-    });
-    const pool = candidates.slice(0, 25);
-    console.log(`[Proxy VN] Đang tìm proxy VN sống (kiểm tra nhanh ${pool.length} ứng viên)...`);
+      let candidates = list.filter(p => !this.deadProxies.has(p));
+      if (candidates.length === 0) {
+        this.deadProxies.clear();
+        candidates = list.slice();
+      }
 
-    const batchSize = 10;
-    for (let i = 0; i < pool.length; i += batchSize) {
-      const batch = pool.slice(i, i + batchSize);
-      try {
-        const winner = await Promise.any(
-          batch.map(p => new Promise((resolve, reject) => {
-            const cmd = `curl -s -x "${p}" --compressed --connect-timeout 3 -m 6 -H "Accept: application/json" -H "API-KEY: bbbb411dea44849" -H "Authorization: Basic YWRtaW46" -H "User-Agent: okhttp/4.9.0" "https://api.phim4k.space/rest-api/v130/movies?page=1"`;
-            execAsync(cmd)
-              .then(({ stdout }) => {
-                if (stdout && stdout.startsWith("[") && stdout.includes("videos_id")) {
-                  resolve({ proxy: p, sample: stdout });
-                } else {
+      // Ưu tiên SOCKS5 > HTTP/HTTPS > SOCKS4, chỉ thử tối đa 25 proxy nhanh nhất để không treo runner
+      candidates.sort((a, b) => {
+        const score = (p) => p.startsWith("socks5://") ? 2 : (p.startsWith("http") ? 1 : 0);
+        return score(b) - score(a);
+      });
+      const pool = candidates.slice(0, 25);
+      console.log(`[Proxy VN] Đang tìm proxy VN sống (kiểm tra nhanh ${pool.length} ứng viên)...`);
+
+      const batchSize = 10;
+      for (let i = 0; i < pool.length; i += batchSize) {
+        const batch = pool.slice(i, i + batchSize);
+        try {
+          const winner = await Promise.any(
+            batch.map(p => new Promise((resolve, reject) => {
+              const cmd = `curl -s -x "${p}" --compressed --connect-timeout 3 -m 6 -H "Accept: application/json" -H "API-KEY: bbbb411dea44849" -H "Authorization: Basic YWRtaW46" -H "User-Agent: okhttp/4.9.0" "${probeUrl}"`;
+              execAsync(cmd)
+                .then(({ stdout }) => {
+                  if (stdout && stdout.startsWith("[") && stdout.includes("videos_id")) {
+                    resolve({ proxy: p, sample: stdout });
+                  } else {
+                    this.deadProxies.add(p);
+                    reject(new Error("invalid payload"));
+                  }
+                })
+                .catch((err) => {
                   this.deadProxies.add(p);
-                  reject(new Error("invalid payload"));
-                }
-              })
-              .catch((err) => {
-                this.deadProxies.add(p);
-                reject(err);
-              });
-          }))
-        );
+                  reject(err);
+                });
+            }))
+          );
 
-        this.activeProxy = winner.proxy;
-        console.log(`[Proxy VN] => Đã kết nối thành công qua Proxy VN: ${this.activeProxy}`);
-        return winner;
-      } catch {}
+          this.activeProxy = winner.proxy;
+          this.lastProbeFailedAt = 0;
+          this.lastFailReason = "";
+          console.log(`[Proxy VN] => Đã kết nối thành công qua Proxy VN: ${this.activeProxy}`);
+          return winner;
+        } catch {}
+      }
+
+      this.lastProbeFailedAt = Date.now();
+      this.lastFailReason = `0/${pool.length} proxy VN hợp lệ`;
+      console.warn(`[Proxy VN] Không tìm thấy proxy VN nào phản hồi 200 OK (tạm bỏ qua proxy trong ${Math.round(this.probeCooldownMs / 1000)}s để tránh lặp lại).`);
+      return null;
+    })();
+
+    try {
+      return await this.probeInFlight;
+    } finally {
+      this.probeInFlight = null;
     }
-
-    console.warn("[Proxy VN] Không tìm thấy proxy VN nào phản hồi 200 OK (dừng tìm kiếm để tránh treo máy).");
-    return null;
   }
 
-  async fetchJson(url, maxRetries = 2) {
+  async fetchJson(url, maxRetries = 2, opts = {}) {
+    const probeUrl = opts.probeUrl || url.replace(/\/rest-api\/v\d+\/.*$/, "/rest-api/v130/movies?page=1");
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       if (!this.activeProxy) {
-        const win = await this.findWorkingProxy();
+        const win = await this.findWorkingProxy(probeUrl);
         if (!win || !win.proxy) {
-          console.warn(`[Proxy VN] Chưa tìm được proxy khả dụng.`);
+          if (!this.lastFailReason) this.lastFailReason = "chưa tìm được proxy khả dụng";
           return null;
         }
         if (url.includes("movies?page=1") && win && win.sample) {

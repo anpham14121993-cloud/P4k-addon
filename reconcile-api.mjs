@@ -57,7 +57,7 @@ async function fetchLiveCatalogSnapshot() {
     ["tvseries", s],
   ]) {
     if (!res.complete) {
-      throw new Error(`Không tải trọn vẹn danh mục ${name} (dừng ở trang ${res.errorPage}). Hủy đối soát để tránh xóa nhầm DB.`);
+      throw new Error(`Không tải trọn vẹn danh mục ${name} (dừng ở trang ${res.errorPage}${res.lastError ? ": " + res.lastError : ""}). Hủy đối soát để tránh xóa nhầm DB.`);
     }
     console.log(`[API] ${name}: ${res.items.length} mục (${res.pagesFetched} trang, trọn vẹn).`);
   }
