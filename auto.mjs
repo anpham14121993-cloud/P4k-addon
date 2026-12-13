@@ -287,7 +287,7 @@ async function feedOne() {
     const oneWord = /^[a-z]{3,20}$/.test(rbase);
     const hyphenLower = /^[a-z]+(-[a-z]+){1,6}$/.test(rbase);
     const probePure = pureLower && !isSelf && !hasAiTags && (oneWord || hyphenLower) && !AI_SLUG_RE.test(rbase);
-    const probeTwoDig = /^[a-z]{4,20}\d{2}$/.test(author) && isSelf && !hasAiTags;
+    const probeTwoDig = /^[a-z]{3,25}\d{1,2}$/.test(author) && (isSelf || (oneWord && !AI_SLUG_RE.test(rbase))) && !hasAiTags;
     let probedOk = false;
     if (!isFarmStrict(author) && !(pureLower && isSelf)) {
       if (!(probePure || probeTwoDig)) continue;
