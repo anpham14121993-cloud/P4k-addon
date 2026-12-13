@@ -148,7 +148,13 @@ async function repoInfo(kind, id) {
   if (!r.ok || !r.data || typeof r.data !== "object") return { ok: false, status: r.status };
   const d = r.data;
   const updatedAt = d.lastModified ? (Date.parse(d.lastModified) || 0) : d.updatedAt ? (Date.parse(d.updatedAt) || 0) : 0;
-  return { ok: true, sha: d.sha || null, lastModified: updatedAt, updatedAt };
+  return {
+    ok: true,
+    sha: d.sha || null,
+    lastModified: updatedAt,
+    updatedAt,
+    disabled: !!(d.disabled || d.gated || d.private),
+  };
 }
 
 // ---------------- scheduler: chia slot theo backlog ----------------
@@ -272,6 +278,7 @@ async function feedOne() {
     const id = String(x.id), author = id.split("/")[0];
     if (feedIds.has(id)) { feedDup++; continue; } // trùng trong run: đã xử lý rồi, khỏi đọc DB lại
     feedIds.add(id);
+    if (x.disabled || x.gated || x.private) continue;
     if (isInvalidFarmName(author)) { feedStyle++; continue; }
     const rbase = id.split("/").slice(1).join("/");
     const isSelf = id === author + "/" + author;
@@ -296,7 +303,7 @@ async function feedOne() {
     const hasId = !!(acc && acc.has_id);
     if (/^[A-Z]/.test(author) && !hasId) { feedStyle++; continue; }
     if (acc && acc.nrepo >= 20 && !hasId) { feedStyle++; continue; }
-    const lowerNum = /^[a-z]{2,}[0-9]{1,7}$/.test(author);
+    const lowerNum = /^[a-z]{2,}[0-9]{1,12}$/.test(author);
     const capWord = /^[A-Za-z]{3,20}$/.test(rbase);
     // Account đã có phim (hasId): chấp nhận mọi repo của account đó
     // (kể cả tên chứa số/dấu '-'/'_'/generic) để không sót phim.
@@ -393,20 +400,14 @@ async function invOne(a) {
     invSkip++; return;
   }
   const own = (id) => String(id).startsWith(u + "/");
-  if (Array.isArray(bk.data)) for (const b of bk.data) if (own(b.id) || isFarm(String(b.id).split("/")[0])) { if (await upsertRepoMeta(db, b.id, u, "bucket", b.updatedAt)) invEnq++; }
-  if (Array.isArray(ds.data)) for (const z of ds.data) if (own(z.id) || isFarm(String(z.id).split("/")[0])) { if (await upsertRepoMeta(db, z.id, u, "dataset", z.lastModified)) invEnq++; }
+  if (Array.isArray(bk.data)) for (const b of bk.data) if (!b.disabled && !b.private && (own(b.id) || isFarm(String(b.id).split("/")[0]))) { if (await upsertRepoMeta(db, b.id, u, "bucket", b.updatedAt)) invEnq++; }
+  if (Array.isArray(ds.data)) for (const z of ds.data) if (!z.disabled && !z.gated && !z.private && (own(z.id) || isFarm(String(z.id).split("/")[0]))) { if (await upsertRepoMeta(db, z.id, u, "dataset", z.lastModified)) invEnq++; }
   if (ds.complete && bk.complete) {
-    // API có thể trả thiếu mà không báo lỗi: chỉ đánh dấu đã quét khi khớp overview.
-    const short = ovCounts && (bk.data.length < ovCounts.b || ds.data.length < ovCounts.d);
-    if (short) {
-      invFail++;
-      invTried.set(u, Date.now() + 10 * 60e3);
-      log(`inv thieu ${u} bucket=${bk.data.length}/${ovCounts.b} dataset=${ds.data.length}/${ovCounts.d}`);
-    } else {
-      await setScanned(db, u);
-      await reevalAccount(db, u); // junk nếu hết phim + không còn repo 'new'
-      invOk++;
-    }
+    // /api/datasets?author=... ẩn repo bị HF khóa (disabled:true) hoặc private trong khi overview vẫn đếm,
+    // nên khi cả 2 listing hoàn tất (HTTP 200) phải đánh dấu setScanned để không lặp vô hạn.
+    await setScanned(db, u);
+    await reevalAccount(db, u); // junk nếu hết phim + không còn repo 'new'
+    invOk++;
     if (pending.inv > 0) pending.inv--;
   }
   else { invFail++; invTried.set(u, Date.now() + 10 * 60e3); if (pending.inv > 0) pending.inv--; }
@@ -529,7 +530,11 @@ async function indexOne() {
   const info = await repoInfo(r.kind, r.id);
   let handled = false, changed = false;
   try {
-    if (info.ok) {
+    if ((info.ok && info.disabled) || (!info.ok && (info.status === 401 || info.status === 403 || info.status === 404))) {
+      await finishRepo(db, r.id, r.kind, { dead: true });
+      if (r.account) await reevalAccount(db, r.account);
+      handled = true;
+    } else if (info.ok) {
       if (r.kind !== "bucket" && prev.sha && info.sha) {
         if (prev.sha === info.sha) {
           await touchRepo(db, r.id, r.kind, info.sha, info.lastModified);

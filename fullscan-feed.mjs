@@ -730,7 +730,7 @@ async function feedLoop() {
       if (/^[A-Z]/.test(it.author) && !hasId) { stats.feedStyle++; continue; }
       if (acc && acc.nrepo >= 20 && !hasId) { stats.feedStyle++; continue; }
 
-      const lowerNum = /^[a-z]{2,}[0-9]{1,7}$/.test(it.author);
+      const lowerNum = /^[a-z]{2,}[0-9]{1,12}$/.test(it.author);
       const capWord = /^[A-Za-z]{3,20}$/.test(it.rbase);
       const hyphenWord = it.rbase.includes("-") && /^[A-Za-z0-9-]{3,30}$/.test(it.rbase);
       const take = it.isSelf || hasId || it.probedOk || (it.oneWord && lowerNum) || (capWord && lowerNum) || (hasId && hyphenWord);

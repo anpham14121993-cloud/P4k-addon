@@ -36,17 +36,17 @@ export const isPureLowerFarm = (u) => /^[a-z]{10,25}$/.test(String(u || ""));
 export const isFarm = (u) => {
   const s = String(u || "");
   if (isInvalidFarmName(s)) return false;
-  return /^[a-z]+\d{3,10}$/i.test(s) || /^[a-z]+\d{1,4}[a-z]+\d{0,4}$/i.test(s) || isPureLowerFarm(s);
+  return /^[a-z]+\d{3,12}$/i.test(s) || /^[a-z]+\d{1,4}[a-z]+\d{0,4}$/i.test(s) || isPureLowerFarm(s);
 };
 // isFarmStrict (cho feed quét toàn HF): BẮT BUỘC có số -> tránh kéo org/tên ML hợp lệ.
 export const isFarmStrict = (u) => {
   const s = String(u || "");
   if (isInvalidFarmName(s)) return false;
-  return /^[a-z]+\d{3,10}$/i.test(s) || /^[a-z]+\d{1,4}[a-z]+\d{0,4}$/i.test(s);
+  return /^[a-z]+\d{3,12}$/i.test(s) || /^[a-z]+\d{1,4}[a-z]+\d{0,4}$/i.test(s);
 };
 
 // ---------- chấm điểm ưu tiên (dựa mẫu đo trên DB: bucket/self-repo của account lowercase+digits) ----------
-const LOW_NUM = /^[a-z]{2,}[0-9]{1,7}$/;
+const LOW_NUM = /^[a-z]{2,}[0-9]{1,12}$/;
 export function accountScore(u, a = {}) {
   let s = 0;
   if (a.has_id) s += 100;
