@@ -23,12 +23,14 @@ jobs:
         with:
           node-version: "24"
       - name: Đồng bộ thời gian thực Phim4K (Smart Dedup)
+        shell: bash
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
           TURSO_TIMEOUT: "90000"
           TURSO_MAX_CONCURRENT: "2"
         run: |
+          set -o pipefail
           PAGES="${{ github.event.inputs.pages || '5' }}"
           node sync-realtime.mjs --pages "$PAGES" --delay 250 2>&1 | tee sync.log
       - name: Báo cáo kết quả
