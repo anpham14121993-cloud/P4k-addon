@@ -6,6 +6,8 @@ import { createRequire } from "node:module";
 import { tursoClient } from "./turso-http.mjs";
 const require = createRequire(import.meta.url);
 const LIMIT = parseInt(process.env.P4K_CLEAN_CHUNK || "500", 10);
+const REPO_ROUNDS = Math.max(1, parseInt(process.env.P4K_CLEAN_ROUNDS || "20", 10));
+const ORPHAN_ROUNDS = Math.max(0, parseInt(process.env.P4K_ORPHAN_ROUNDS || "40", 10));
 
 let exec;
 if (process.env.P4K_TURSO_LOCAL) {
@@ -35,10 +37,10 @@ try {
   }
 } catch { }
 
-let dead = 0, junk = 0;
+let dead = 0, junk = 0, orphanReset = 0;
 for (const [label, sql] of [["dead", DEAD], ["junk", JUNK]]) {
   let removed = 0, rounds = 0;
-  for (; rounds < 20; rounds++) {
+  for (; rounds < REPO_ROUNDS; rounds++) {
     const rows = (await exec(sql, [LIMIT])).rows;
     if (!rows.length) break;
     for (const r of rows) {
@@ -50,5 +52,28 @@ for (const [label, sql] of [["dead", DEAD], ["junk", JUNK]]) {
   }
   if (label === "dead") dead = removed; else junk = removed;
 }
-console.log(`DONE dead_files=${dead} junk_files=${junk} rounds_ok`);
+
+// Reset các episodes_streams.hf_id trỏ tới file đã bị xóa khỏi bảng files (dùng index idx_stream_hf & idx_files_sizename).
+const ORPHAN_HF_SQL = `
+  UPDATE episodes_streams
+  SET hf_id = NULL, hf_status = NULL, hf_fails = NULL, hf_checked_at = NULL, rail_size = NULL
+  WHERE id IN (
+    SELECT id FROM episodes_streams
+    WHERE hf_id IS NOT NULL
+      AND NOT EXISTS (SELECT 1 FROM files f WHERE f.name >= episodes_streams.hf_id || '.' AND f.name < episodes_streams.hf_id || '/')
+    LIMIT ?
+  )
+`;
+for (let rounds = 0; rounds < ORPHAN_ROUNDS; rounds++) {
+  const res = await exec(ORPHAN_HF_SQL, [LIMIT]);
+  const ch = Number(res.changes || 0);
+  if (ch <= 0) break;
+  orphanReset += ch;
+  if (orphanReset % (LIMIT * 5) === 0 || ch < LIMIT) {
+    console.log(`orphan_hf -${ch} (tong -${orphanReset})`);
+  }
+  if (ch < LIMIT) break;
+}
+
+console.log(`DONE dead_files=${dead} junk_files=${junk} orphan_hf_reset=${orphanReset} rounds_ok`);
 try { await exec("INSERT OR REPLACE INTO meta(key,val) VALUES('clean_dead_at',?)", [String(Date.now())]); } catch { }
