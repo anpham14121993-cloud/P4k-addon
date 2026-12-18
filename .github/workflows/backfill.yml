@@ -52,6 +52,7 @@ jobs:
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          CONFIG_SECRET: ${{ secrets.CONFIG_SECRET }}
         run: |
           ARGS="--type ${{ github.event.inputs.type }} --from-page ${{ github.event.inputs.from_page }} --to-page ${{ github.event.inputs.to_page }} --delay ${{ github.event.inputs.delay }} --batch-size ${{ github.event.inputs.batch_size }}"
           [ "${{ github.event.inputs.force }}" = "true" ] && ARGS="$ARGS --force"

@@ -1,8 +1,8 @@
 // vn-proxy.mjs — Quản lý và tự động xoay vòng Proxy Việt Nam (vượt Cloudflare WAF Geo-Block).
-import { exec } from "child_process";
+import { execFile } from "child_process";
 import { promisify } from "util";
 
-const execAsync = promisify(exec);
+const execFileAsync = promisify(execFile);
 
 export const IS_GH_ACTIONS = !!process.env.GITHUB_ACTIONS;
 
@@ -12,6 +12,24 @@ export const P4K_HEADERS = {
   "Authorization": "Basic " + Buffer.from("admin:").toString("base64"),
   "User-Agent": "okhttp/4.9.0",
 };
+
+function buildCurlArgs(proxy, url, headers = P4K_HEADERS, connectSec = 3, maxSec = 6) {
+  const args = [
+    "-s",
+    "-x",
+    String(proxy || ""),
+    "--compressed",
+    "--connect-timeout",
+    String(connectSec),
+    "-m",
+    String(maxSec),
+  ];
+  for (const [k, v] of Object.entries(headers || P4K_HEADERS)) {
+    if (v != null && v !== "") args.push("-H", `${k}: ${v}`);
+  }
+  args.push(String(url || ""));
+  return args;
+}
 
 export class VNProxyManager {
   constructor() {
@@ -77,7 +95,7 @@ export class VNProxyManager {
     return this.cachedList;
   }
 
-  async findWorkingProxy(probeUrl = "https://api.phim4k.space/rest-api/v130/movies?page=1") {
+  async findWorkingProxy(probeUrl = "https://api.phim4k.space/rest-api/v130/movies?page=1", headers = P4K_HEADERS) {
     if (this.probeInFlight) return this.probeInFlight;
     if (this.lastProbeFailedAt && Date.now() - this.lastProbeFailedAt < this.probeCooldownMs) {
       return null;
@@ -112,8 +130,7 @@ export class VNProxyManager {
         try {
           const winner = await Promise.any(
             batch.map(p => new Promise((resolve, reject) => {
-              const cmd = `curl -s -x "${p}" --compressed --connect-timeout 3 -m 6 -H "Accept: application/json" -H "API-KEY: bbbb411dea44849" -H "Authorization: Basic YWRtaW46" -H "User-Agent: okhttp/4.9.0" "${probeUrl}"`;
-              execAsync(cmd)
+              execFileAsync("curl", buildCurlArgs(p, probeUrl, headers, 3, 6), { maxBuffer: 10 * 1024 * 1024 })
                 .then(({ stdout }) => {
                   if (stdout && stdout.startsWith("[") && stdout.includes("videos_id")) {
                     resolve({ proxy: p, sample: stdout });
@@ -151,10 +168,11 @@ export class VNProxyManager {
   }
 
   async fetchJson(url, maxRetries = 2, opts = {}) {
+    const headers = (opts && opts.headers) || P4K_HEADERS;
     const probeUrl = opts.probeUrl || url.replace(/\/rest-api\/v\d+\/.*$/, "/rest-api/v130/movies?page=1");
     for (let attempt = 1; attempt <= maxRetries; attempt++) {
       if (!this.activeProxy) {
-        const win = await this.findWorkingProxy(probeUrl);
+        const win = await this.findWorkingProxy(probeUrl, headers);
         if (!win || !win.proxy) {
           if (!this.lastFailReason) this.lastFailReason = "chưa tìm được proxy khả dụng";
           return null;
@@ -165,9 +183,12 @@ export class VNProxyManager {
       }
 
       // Cho activeProxy thử 1 lần
-      const cmd = `curl -s -x "${this.activeProxy}" --compressed --connect-timeout 5 -m 12 -H "Accept: application/json" -H "API-KEY: bbbb411dea44849" -H "Authorization: Basic YWRtaW46" -H "User-Agent: okhttp/4.9.0" "${url}"`;
       try {
-        const { stdout } = await execAsync(cmd);
+        const { stdout } = await execFileAsync(
+          "curl",
+          buildCurlArgs(this.activeProxy, url, headers, 5, 12),
+          { maxBuffer: 20 * 1024 * 1024 }
+        );
         if (!stdout || stdout.trim().length === 0) throw new Error("Empty response");
         const data = JSON.parse(stdout);
         if (data && (Array.isArray(data) || data.videos_id || data.status !== "error")) {

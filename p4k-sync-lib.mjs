@@ -2,6 +2,7 @@
 import fs from "fs";
 import { tursoClient } from "./turso-http.mjs";
 import { vnProxy, P4K_HEADERS } from "./vn-proxy.mjs";
+import { setEnv as setCoreEnv, fetchDynamicConfig as fetchCoreDynamicConfig } from "./core.mjs";
 
 export const P4K_API_BASE = process.env.P4K_API_BASE || "https://api.phim4k.space/rest-api/v130/";
 export const P4K_CF_PROXY_BASE = "https://phim4k-addon.notthingp.workers.dev/api-proxy/";
@@ -21,6 +22,81 @@ function normalizeApiBase(raw) {
   } catch {
     return null;
   }
+}
+
+function uniqueBases(list) {
+  const out = [];
+  for (const raw of list) {
+    const b = normalizeApiBase(raw);
+    if (b && !out.includes(b)) out.push(b);
+  }
+  return out;
+}
+
+function buildApiHeaders(apiKey = "") {
+  const user = process.env.P4K_API_USER || "admin";
+  const pass = process.env.P4K_API_PASS || "";
+  return {
+    ...P4K_HEADERS,
+    "API-KEY": apiKey || process.env.P4K_API_KEY || P4K_HEADERS["API-KEY"],
+    "Authorization": "Basic " + Buffer.from(`${user}:${pass}`).toString("base64"),
+  };
+}
+
+export async function resolveDynamicApiConfig({ force = false, envApiBase = process.env.P4K_API_BASE } = {}) {
+  const envBase = normalizeApiBase(envApiBase);
+  const headers = buildApiHeaders();
+
+  if (process.env.CONFIG_SECRET) {
+    try {
+      setCoreEnv(process.env);
+      const cfg = await fetchCoreDynamicConfig({ force });
+      if (cfg && cfg.source) {
+        const dynBases = uniqueBases([
+          envBase,
+          ...(Array.isArray(cfg.apiBases) ? cfg.apiBases : []),
+          cfg.apiBase,
+          cfg.apiFallback,
+          cfg.jsonBase,
+        ]);
+        if (dynBases.length > 0) {
+          let host = "dynamic";
+          try { host = new URL(cfg.source).host; } catch {}
+          return {
+            apiBase: dynBases[0],
+            apiBases: dynBases,
+            headers: buildApiHeaders(cfg.apiKey),
+            source: `dynamic:${host}`,
+          };
+        }
+      }
+    } catch {}
+  }
+
+  try {
+    const r = await fetch(P4K_WORKER_DIAG_URL, { signal: AbortSignal.timeout(6000) });
+    if (r.ok) {
+      const j = await r.json().catch(() => null);
+      const c = j && j.config;
+      const diagBases = uniqueBases([envBase, c && c.apiBase, c && c.apiFallback, c && c.jsonBase]);
+      if (diagBases.length > 0) {
+        return {
+          apiBase: diagBases[0],
+          apiBases: diagBases,
+          headers,
+          source: "diag",
+        };
+      }
+    }
+  } catch {}
+
+  const fbBase = envBase || P4K_API_BASE;
+  return {
+    apiBase: fbBase,
+    apiBases: [fbBase],
+    headers,
+    source: "fallback",
+  };
 }
 
 export function loadTursoClient() {
@@ -154,9 +230,14 @@ export function episodeInfo(seasonEntry, ep) {
 }
 
 export function createP4kApi(opts = {}) {
-  let apiBase = normalizeApiBase(opts.apiBase || process.env.P4K_API_BASE) || P4K_API_BASE;
+  const initEnvBase = opts.apiBase || process.env.P4K_API_BASE;
+  let apiBase = normalizeApiBase(initEnvBase) || P4K_API_BASE;
+  let apiBases = [apiBase];
+  let headers = buildApiHeaders();
+  let configSource = "fallback";
+  let configInitialized = false;
+  let configInitPromise = null;
   let globalCoolUntil = 0;
-  let diagChecked = false;
   let lastError = null;
 
   function setLastError(patch) {
@@ -172,21 +253,37 @@ export function createP4kApi(opts = {}) {
     return (lastError && lastError.summary) || "không rõ nguyên nhân";
   }
 
-  async function refreshBaseFromDiag() {
-    if (diagChecked || process.env.P4K_API_BASE) return false;
-    diagChecked = true;
-    try {
-      const r = await fetch(P4K_WORKER_DIAG_URL, { signal: AbortSignal.timeout(6000) });
-      if (!r.ok) return false;
-      const j = await r.json().catch(() => null);
-      const nextBase = normalizeApiBase(j && j.config && j.config.apiBase);
-      if (nextBase && nextBase !== apiBase) {
-        console.log(`[API] Phát hiện apiBase mới từ _diag: ${nextBase} (thay cho ${apiBase})`);
-        apiBase = nextBase;
-        return true;
+  async function initDynamicConfig({ force = false } = {}) {
+    if (!force && configInitialized) return apiBase;
+    if (!force && configInitPromise) return configInitPromise;
+    configInitPromise = (async () => {
+      const prevBase = apiBase;
+      const res = await resolveDynamicApiConfig({ force, envApiBase: initEnvBase });
+      apiBase = res.apiBase;
+      apiBases = res.apiBases;
+      headers = res.headers;
+      configSource = res.source;
+      configInitialized = true;
+      const extraCount = Math.max(0, apiBases.length - 1);
+      console.log(
+        `[CONFIG] Nguồn=${configSource} | apiBase=${apiBase}${extraCount ? ` (+${extraCount} dự phòng)` : ""}`
+      );
+      if (apiBase !== prevBase) {
+        console.log(`[API] Cập nhật apiBase mới: ${apiBase} (thay cho ${prevBase})`);
       }
-    } catch {}
-    return false;
+      return apiBase;
+    })();
+    try {
+      return await configInitPromise;
+    } finally {
+      configInitPromise = null;
+    }
+  }
+
+  async function refreshBaseFromDiag() {
+    const prevBase = apiBase;
+    await initDynamicConfig({ force: true });
+    return apiBase !== prevBase;
   }
 
   async function fetchManualFollow(url, maxHops = 3) {
@@ -194,7 +291,7 @@ export function createP4kApi(opts = {}) {
     const visited = new Set([cur]);
     for (let hop = 0; hop <= maxHops; hop++) {
       const r = await fetch(cur, {
-        headers: P4K_HEADERS,
+        headers,
         redirect: "manual",
         signal: AbortSignal.timeout(10000),
       });
@@ -224,9 +321,10 @@ export function createP4kApi(opts = {}) {
   }
 
   async function fetchViaCfProxy(url) {
-    if (!url.startsWith(apiBase)) return null;
+    const matchedBase = [apiBase, ...apiBases].find((b) => b && url.startsWith(b));
+    if (!matchedBase) return null;
     try {
-      const proxyUrl = P4K_CF_PROXY_BASE + url.slice(apiBase.length);
+      const proxyUrl = P4K_CF_PROXY_BASE + url.slice(matchedBase.length);
       const r = await fetch(proxyUrl, { signal: AbortSignal.timeout(12000) });
       const text = await r.text();
       if (r.ok) {
@@ -247,19 +345,20 @@ export function createP4kApi(opts = {}) {
     return null;
   }
 
-  async function tryVnProxy(url) {
-    const probeUrl = new URL("movies?page=1", apiBase).toString();
-    const data = await vnProxy.fetchJson(url, 1, { probeUrl });
+  async function tryVnProxy(url, activeBase = apiBase) {
+    const probeUrl = new URL("movies?page=1", activeBase).toString();
+    const data = await vnProxy.fetchJson(url, 1, { probeUrl, headers });
     if (data) return data;
     setLastError({ vnProxy: vnProxy.lastFailReason || "không có proxy khả dụng" });
     return null;
   }
 
-  async function fetchWithRetry(url, maxRetries = 3) {
+  async function fetchSingleBase(url, maxRetries = 3, activeBase = apiBase) {
     lastError = { url, direct: null, cfProxy: null, vnProxy: null, summary: "" };
     if (vnProxy.activeProxy) {
       const data = await vnProxy.fetchJson(url, maxRetries, {
-        probeUrl: new URL("movies?page=1", apiBase).toString(),
+        probeUrl: new URL("movies?page=1", activeBase).toString(),
+        headers,
       });
       if (data) return data;
     }
@@ -275,7 +374,7 @@ export function createP4kApi(opts = {}) {
           setLastError({ direct: `HTTP ${r.status} (vòng lặp redirect về chính nó)` });
           const cfData = await fetchViaCfProxy(url);
           if (cfData) return cfData;
-          return tryVnProxy(url);
+          return tryVnProxy(url, activeBase);
         }
         if (r.status === 429) {
           setLastError({ direct: "HTTP 429 (rate limit)" });
@@ -289,7 +388,7 @@ export function createP4kApi(opts = {}) {
           setLastError({ direct: "HTTP 403 (WAF chặn)" });
           const cfData = await fetchViaCfProxy(url);
           if (cfData) return cfData;
-          return tryVnProxy(url);
+          return tryVnProxy(url, activeBase);
         }
         if (!r.ok) {
           setLastError({ direct: `HTTP ${r.status}` });
@@ -300,7 +399,7 @@ export function createP4kApi(opts = {}) {
             }
             const cfData = await fetchViaCfProxy(url);
             if (cfData) return cfData;
-            return tryVnProxy(url);
+            return tryVnProxy(url, activeBase);
           }
           const cfData = await fetchViaCfProxy(url);
           if (cfData) return cfData;
@@ -321,7 +420,7 @@ export function createP4kApi(opts = {}) {
         const cfData = await fetchViaCfProxy(url);
         if (cfData) return cfData;
         if (i === maxRetries - 1) {
-          return tryVnProxy(url);
+          return tryVnProxy(url, activeBase);
         }
         await sleep(1500 * (i + 1));
       }
@@ -329,7 +428,36 @@ export function createP4kApi(opts = {}) {
     return null;
   }
 
+  async function fetchWithRetry(url, maxRetries = 3) {
+    const prevBase = apiBase;
+    if (!configInitialized) {
+      await initDynamicConfig();
+      if (url.startsWith(prevBase) && apiBase !== prevBase) {
+        url = apiBase + url.slice(prevBase.length);
+      }
+    }
+    const matchedBase = [apiBase, ...apiBases].find((b) => b && url.startsWith(b)) || apiBase;
+    const primaryRes = await fetchSingleBase(url, maxRetries, matchedBase);
+    if (primaryRes !== null) return primaryRes;
+
+    if (url.startsWith(matchedBase) && apiBases.length > 1) {
+      const rel = url.slice(matchedBase.length);
+      for (const altBase of apiBases) {
+        if (!altBase || altBase === matchedBase) continue;
+        const altUrl = altBase + rel;
+        const altRes = await fetchSingleBase(altUrl, Math.min(2, maxRetries), altBase);
+        if (altRes !== null) {
+          console.log(`[API] Tự động chuyển sang base dự phòng: ${altBase}`);
+          apiBase = altBase;
+          return altRes;
+        }
+      }
+    }
+    return null;
+  }
+
   async function isTitleAliveOnApi(vId, mediaType) {
+    if (!configInitialized) await initDynamicConfig();
     const detailType = mediaType === "series" || mediaType === "tvseries" ? "tvseries" : "movie";
     const d = await fetchWithRetry(`${apiBase}single_details?type=${detailType}&id=${vId}`, 2);
     return !!(d && d.videos_id);
@@ -340,6 +468,7 @@ export function createP4kApi(opts = {}) {
    * Chỉ đánh dấu complete=true khi đọc sạch tới EOF mà không gãy trang nào.
    */
   async function fetchFullCatalogList(endpoint, { limit = 100, maxPages = 200, delayMs = 60 } = {}) {
+    if (!configInitialized) await initDynamicConfig();
     const items = [];
     let pagesFetched = 0;
     let complete = false;
@@ -367,7 +496,11 @@ export function createP4kApi(opts = {}) {
   }
 
   return {
+    initDynamicConfig,
     getApiBase: () => apiBase,
+    getApiBases: () => [...apiBases],
+    getHeaders: () => ({ ...headers }),
+    getConfigSource: () => configSource,
     refreshBaseFromDiag,
     getLastError: () => lastError,
     formatLastError,

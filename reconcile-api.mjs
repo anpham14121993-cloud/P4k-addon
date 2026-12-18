@@ -4,7 +4,6 @@
 // - Xóa toàn bộ ID không còn tồn tại trong danh mục sống của API để DB khớp 100% với Phim4K.
 
 import {
-  P4K_API_BASE,
   BatchCollector,
   createCliArgs,
   createP4kApi,
@@ -140,9 +139,12 @@ async function collectPreservedData(clientRef, deleteIds, dbMap) {
 }
 
 async function main() {
+  await api.initDynamicConfig();
+
   console.log("=============================================================================");
   console.log(">>> ĐỐI SOÁT 100% DANH MỤC API PHIM4K <-> ORACLE/TURSO DB (LỰA CHỌN A) <<<");
   console.log(`Chế độ: ${DRY_RUN ? "DRY-RUN (Chỉ đọc)" : "GHI DATABASE"} | Type: ${TARGET_TYPE} | Conc: ${CONCURRENCY} | Delay: ${DELAY_MS}ms`);
+  console.log(`API Base: ${api.getApiBase()} (${api.getConfigSource()})`);
   console.log("=============================================================================\n");
 
   const { liveMap, movieCount, seriesCount } = await fetchLiveCatalogSnapshot();
@@ -210,7 +212,7 @@ async function main() {
       const i = syncIdx++;
       const entry = toSync[i];
       const detailType = entry.type === "series" ? "tvseries" : "movie";
-      const d = await api.fetchWithRetry(`${P4K_API_BASE}single_details?type=${detailType}&id=${entry.id}`, 3);
+      const d = await api.fetchWithRetry(`${api.getApiBase()}single_details?type=${detailType}&id=${entry.id}`, 3);
       if (!d || !d.videos_id) {
         stats.detailNotFound++;
         console.warn(`  [${i + 1}/${toSync.length}] [${entry.id}] single_details rỗng/không tồn tại (${d && d.message ? d.message : "null"}).`);

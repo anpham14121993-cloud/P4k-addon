@@ -42,7 +42,11 @@
 const PROCESS_ENV = (typeof process !== "undefined" && process.env) ? process.env : {};
 let ENV = PROCESS_ENV;
 // Nạp secrets từ Cloudflare Worker env (worker.mjs gọi setEnv(env) ở request đầu).
-export function setEnv(e) { ENV = e || {}; applySecrets(ENV); }
+export function setEnv(e) {
+  ENV = e || {};
+  applySecrets(ENV);
+  dynamicCache = { at: 0, value: null };
+}
 const HF_ENDPOINT = String(PROCESS_ENV.HF_ENDPOINT || "https://huggingface.co").replace(/\/$/, "");
 
 // DB adapter inject: { row(id) -> row|null, variants(id) -> rows[] } (async).
@@ -92,7 +96,9 @@ const CONFIG_SOURCES = [
 // Giá trị này CHỈ là dự phòng — mọi host thật đến từ config động.
 const FALLBACK_CFG = {
   apiBase: "https://api.phim4k.space/rest-api/v130/",
+  apiFallback: "",
   jsonBase: "https://api.phim4k.space/rest-api/v130/",
+  apiBases: ["https://api.phim4k.space/rest-api/v130/"],
   cdnBase: "https://svpc.cryboiz.workers.dev",
   cdnFallback: "https://svatv.cryboiz.workers.dev",
   apiKey: "bbbb411dea44849",
@@ -325,31 +331,46 @@ function b64urlToBytes(s) {
 //   nguồn đầu (rip) = resolver chính (cdnBase),
 //   nguồn sau (ltv) = resolver dự phòng (cdnFallback).
 // Resolve trực tiếp + egress mint đều thử theo đúng thứ tự đó.
-async function fetchDynamicConfig() {
-  if (Date.now() - dynamicCache.at < DYNAMIC_TTL_MS) return dynamicCache.value;
-  const fallback = { ...FALLBACK_CFG };
+export async function fetchDynamicConfig({ force = false } = {}) {
+  if (!force && dynamicCache.value && Date.now() - dynamicCache.at < DYNAMIC_TTL_MS) {
+    return dynamicCache.value;
+  }
+  const fallback = { ...FALLBACK_CFG, apiBases: [...FALLBACK_CFG.apiBases] };
   if (!CONFIG_SECRET) {
     dynamicCache = { at: Date.now(), value: fallback };
     return fallback;
   }
-  const build = (data, fallback, source) => {
-    const url = (v) => (v ? "https://" + v : "");
+  const toHttps = (v) => {
+    const s = String(v || "").trim().replace(/\/+$/, "");
+    if (!s) return "";
+    return /^https?:\/\//i.test(s) ? s : "https://" + s;
+  };
+  const toApiBase = (v) => {
+    const u = toHttps(v);
+    if (!u) return "";
+    return /\/rest-api\/v\d+$/i.test(u) ? u + "/" : u + "/rest-api/v130/";
+  };
+  const build = (data, fb, source) => {
+    const apiBase = toApiBase(data.api) || fb.apiBase;
+    const jsonBase = toApiBase(data.json) || fb.jsonBase;
     return {
       source,
-      apiBase: url(data.api) ? url(data.api) + "/rest-api/v130/" : fallback.apiBase,
-      jsonBase: url(data.json) ? url(data.json) + "/rest-api/v130/" : fallback.jsonBase,
-      cdnBase: url(data.cdn) || fallback.cdnBase,
+      apiBase,
+      apiFallback: "",
+      jsonBase,
+      apiBases: [...new Set([apiBase, jsonBase].filter(Boolean))],
+      cdnBase: toHttps(data.cdn) || fb.cdnBase,
       cdnFallback: "",
-      free1: url(data.free1),
-      free2: url(data.free2),
-      image: url(data.image),
-      introdb: url(data.introdb),
-      medata: url(data.medata),
-      tmdblogo: url(data.tmdblogo),
-      tmdbKey: data.tmdb || fallback.tmdbKey,
-      apiKey: data.tokens || fallback.apiKey,
-      prefer: Array.isArray(data.prefer) ? data.prefer : fallback.prefer,
-      signedHosts: Array.isArray(data.signed_hosts) ? data.signed_hosts : fallback.signedHosts,
+      free1: toHttps(data.free1),
+      free2: toHttps(data.free2),
+      image: toHttps(data.image),
+      introdb: toHttps(data.introdb),
+      medata: toHttps(data.medata),
+      tmdblogo: toHttps(data.tmdblogo),
+      tmdbKey: data.tmdb || fb.tmdbKey,
+      apiKey: data.tokens || fb.apiKey,
+      prefer: Array.isArray(data.prefer) ? data.prefer : fb.prefer,
+      signedHosts: Array.isArray(data.signed_hosts) ? data.signed_hosts : fb.signedHosts,
     };
   };
   try {
@@ -377,11 +398,14 @@ async function fetchDynamicConfig() {
       return fallback;
     }
     const prim = build(ok[0].data, fallback, ok[0].src);
-    // Resolver dự phòng: từ nguồn config thứ 2 (ltv), nếu khác resolver chính.
+    // Resolver & API dự phòng: từ nguồn config thứ 2 (ltv), nếu khác nguồn chính.
     if (ok[1] && ok[1].src !== ok[0].src) {
-      const secCdn = "https://" + (ok[1].data.cdn || "").replace(/\/$/, "");
-      if (secCdn !== prim.cdnBase) prim.cdnFallback = secCdn;
+      const secCdn = toHttps(ok[1].data.cdn);
+      if (secCdn && secCdn !== prim.cdnBase) prim.cdnFallback = secCdn;
+      const secApi = toApiBase(ok[1].data.api);
+      if (secApi && secApi !== prim.apiBase) prim.apiFallback = secApi;
     }
+    prim.apiBases = [...new Set([prim.apiBase, prim.apiFallback, prim.jsonBase].filter(Boolean))];
     dynamicCache = { at: Date.now(), value: prim };
     return prim;
   } catch {
@@ -392,7 +416,7 @@ async function fetchDynamicConfig() {
 
 /* ═══════════════════════ 4. UPSTREAM OTV CLIENT ═══════════════════════ */
 
-function authHeaders(cfg) {
+export function authHeaders(cfg) {
   return {
     "API-KEY": (cfg && cfg.apiKey) || FALLBACK_CFG.apiKey,
     "Authorization": "Basic " + btoa(API_USER + ":" + API_PASS),
@@ -402,9 +426,15 @@ function authHeaders(cfg) {
 
 async function getJson(path, cfg, ms = UPSTREAM_TIMEOUT_MS) {
   const bases = [];
-  const b0 = (cfg && cfg.apiBase) || FALLBACK_CFG.apiBase;
-  bases.push(b0);
-  for (const m of API_MIRRORS) if (m !== b0) bases.push(m);
+  const pushBase = (b) => { if (b && !bases.includes(b)) bases.push(b); };
+  if (cfg && Array.isArray(cfg.apiBases)) {
+    for (const b of cfg.apiBases) pushBase(b);
+  }
+  pushBase(cfg && cfg.apiBase);
+  pushBase(cfg && cfg.apiFallback);
+  pushBase(cfg && cfg.jsonBase);
+  if (!bases.length) pushBase(FALLBACK_CFG.apiBase);
+  for (const m of API_MIRRORS) pushBase(m);
   let lastErr;
   for (const base of bases) {
     try {
@@ -2041,11 +2071,14 @@ async function diagAll(request) {
     const t0 = Date.now();
     const cfg = await fetchDynamicConfig();
     out.config = {
+      source: cfg && cfg.source ? safeHostname(cfg.source) : "",
       cdnBase: String((cfg && cfg.cdnBase) || "").replace(/^https?:\/\//, ""),
       cdnFallback: String((cfg && cfg.cdnFallback) || "").replace(/^https?:\/\//, ""),
       free1: String((cfg && cfg.free1) || "").replace(/^https?:\/\//, ""),
       free2: String((cfg && cfg.free2) || "").replace(/^https?:\/\//, ""),
       apiBase: String((cfg && cfg.apiBase) || "").replace(/^https?:\/\//, ""),
+      apiFallback: String((cfg && cfg.apiFallback) || "").replace(/^https?:\/\//, ""),
+      jsonBase: String((cfg && cfg.jsonBase) || "").replace(/^https?:\/\//, ""),
       prefer: (cfg && cfg.prefer) || [],
       signedHosts: (cfg && cfg.signedHosts) || [],
       dynMs: Date.now() - t0,

@@ -1,5 +1,5 @@
 // worker.mjs — entry Cloudflare Workers cho addon Phim4K (DB Turso + Streaming XOR Decryptor cho Hugging Face).
-import { setDb, setEnv, addon, signResolverUrls } from "./core.mjs";
+import { setDb, setEnv, addon, signResolverUrls, fetchDynamicConfig, authHeaders } from "./core.mjs";
 import { tursoDb } from "./turso-db.mjs";
 
 function safeTokenEqual(a, b) {
@@ -519,7 +519,7 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
-    // 1. Proxy API nội bộ
+    // 1. Proxy API nội bộ (dùng config động của addon)
     if (url.pathname === "/api-proxy" || url.pathname.startsWith("/api-proxy/")) {
       let targetPath = url.pathname.replace(/^\/api-proxy\/?/, "");
       let query = url.search;
@@ -535,27 +535,53 @@ export default {
         }
       }
       if (!targetPath) return new Response("Missing path", { status: 400 });
-      const targetUrl = "https://api.phim4k.space/rest-api/v130/" + targetPath.replace(/^\/+/, "") + query;
-      try {
-        const upstream = await fetch(targetUrl, {
-          headers: {
-            "Accept": "application/json",
-            "API-KEY": "bbbb411dea44849",
-            "Authorization": "Basic " + btoa("admin:"),
-            "User-Agent": "okhttp/4.9.0",
-          },
-        });
-        const text = await upstream.text();
-        return new Response(text, {
-          status: upstream.status,
-          headers: {
-            "Content-Type": upstream.headers.get("content-type") || "application/json",
-            "Access-Control-Allow-Origin": "*",
-          },
-        });
-      } catch (e) {
-        return new Response(JSON.stringify({ error: e.message }), { status: 502, headers: { "Content-Type": "application/json" } });
+      if (!ready) {
+        setEnv(env);
+        setDb(tursoDb(env));
+        ready = true;
       }
+      const cfg = await fetchDynamicConfig();
+      const bases = [...new Set([
+        ...(Array.isArray(cfg && cfg.apiBases) ? cfg.apiBases : []),
+        cfg && cfg.apiBase,
+        cfg && cfg.apiFallback,
+        cfg && cfg.jsonBase,
+      ].filter(Boolean))];
+      if (!bases.length) bases.push("https://api.phim4k.space/rest-api/v130/");
+      const fwdHeaders = {
+        ...authHeaders(cfg),
+        "User-Agent": "okhttp/4.9.0",
+      };
+      const cleanPath = targetPath.replace(/^\/+/, "");
+      let lastRes = null;
+      let lastErr = null;
+      for (let i = 0; i < bases.length; i++) {
+        const base = bases[i];
+        const targetUrl = base.replace(/\/?$/, "/") + cleanPath + query;
+        let apiHost = "";
+        try { apiHost = new URL(base).host; } catch {}
+        try {
+          const upstream = await fetch(targetUrl, { headers: fwdHeaders });
+          const text = await upstream.text();
+          const isValidJson = upstream.ok && /^[\[{]/.test(text.trim());
+          lastRes = new Response(text, {
+            status: upstream.status,
+            headers: {
+              "Content-Type": upstream.headers.get("content-type") || "application/json",
+              "Access-Control-Allow-Origin": "*",
+              "X-P4K-Api-Base": apiHost,
+            },
+          });
+          if (isValidJson || i === bases.length - 1) return lastRes;
+        } catch (e) {
+          lastErr = e;
+        }
+      }
+      if (lastRes) return lastRes;
+      return new Response(JSON.stringify({ error: (lastErr && lastErr.message) || "upstream unreachable" }), {
+        status: 502,
+        headers: { "Content-Type": "application/json" },
+      });
     }
 
     // 1b. Ký URL resolver nội bộ cho app Match-HF (giữ nguyên bí mật trong Cloudflare, xác thực bằng TURSO_AUTH_TOKEN)

@@ -3,7 +3,6 @@
 // tích hợp Smart Dedup an toàn (chỉ gộp khi xác nhận ID cũ đã chết trên API) và dọn stream cũ.
 
 import {
-  P4K_API_BASE,
   BatchCollector,
   createCliArgs,
   createP4kApi,
@@ -25,9 +24,12 @@ const FORCE = cli.has("force");
 const startTime = Date.now();
 
 async function main() {
+  await api.initDynamicConfig();
+
   console.log("=============================================================================");
   console.log(">>> ĐỒNG BỘ THỜI GIAN THỰC PHIM4K -> TURSO DATABASE (SMART DEDUP) <<<");
   console.log(`Chế độ: ${DRY_RUN ? "DRY-RUN (Chỉ đọc)" : "GHI DATABASE"} | Số trang quét: ${PAGES}`);
+  console.log(`API Base: ${api.getApiBase()} (${api.getConfigSource()})`);
   console.log("=============================================================================\n");
 
   const collector = new BatchCollector(client, BATCH_SIZE, DRY_RUN);

@@ -4,6 +4,7 @@
 import fs from "fs";
 import { tursoClient } from "./turso-http.mjs";
 import { vnProxy, IS_GH_ACTIONS } from "./vn-proxy.mjs";
+import { resolveDynamicApiConfig } from "./p4k-sync-lib.mjs";
 
 /* ═══════════════════════ CẤU HÌNH & KẾT NỐI DB ═══════════════════════ */
 
@@ -119,7 +120,8 @@ function episodeInfo(seasonEntry, ep) {
 
 /* ═══════════════════════ GỌI API PHIM4K CÓ RETRY ═══════════════════════ */
 
-const headers = {
+let API_BASE = "https://api.phim4k.space/rest-api/v130/";
+let headers = {
   "Accept": "application/json",
   "API-KEY": "bbbb411dea44849",
   "Authorization": "Basic " + Buffer.from("admin:").toString("base64"),
@@ -128,10 +130,12 @@ const headers = {
 
 async function fetchViaCfProxy(url) {
   try {
-    const proxyUrl = url.replace(
-      "https://api.phim4k.space/rest-api/v130/",
-      "https://phim4k-addon.notthingp.workers.dev/api-proxy/"
-    );
+    const proxyUrl = url.startsWith(API_BASE)
+      ? "https://phim4k-addon.notthingp.workers.dev/api-proxy/" + url.slice(API_BASE.length)
+      : url.replace(
+          "https://api.phim4k.space/rest-api/v130/",
+          "https://phim4k-addon.notthingp.workers.dev/api-proxy/"
+        );
     const r = await fetch(proxyUrl, { signal: AbortSignal.timeout(10000) });
     if (r.ok) {
       const data = await r.json();
@@ -143,8 +147,9 @@ async function fetchViaCfProxy(url) {
 
 async function fetchWithRetry(url, maxRetries = 3) {
   // 1. Nếu đã có activeProxy được xác nhận sống -> dùng tiếp
+  const proxyOpts = { probeUrl: `${API_BASE}movies?page=1`, headers };
   if (vnProxy.activeProxy) {
-    const data = await vnProxy.fetchJson(url, maxRetries);
+    const data = await vnProxy.fetchJson(url, maxRetries, proxyOpts);
     if (data) return data;
   }
 
@@ -162,7 +167,7 @@ async function fetchWithRetry(url, maxRetries = 3) {
         const cfData = await fetchViaCfProxy(url);
         if (cfData) return cfData;
         console.warn(`[CF Proxy] Thất bại, thử xoay Proxy VN...`);
-        return vnProxy.fetchJson(url, 2);
+        return vnProxy.fetchJson(url, 2, proxyOpts);
       }
       if (!r.ok) {
         if (r.status >= 500) { await sleep(1000 * (i + 1)); continue; }
@@ -183,7 +188,7 @@ async function fetchWithRetry(url, maxRetries = 3) {
       const cfData = await fetchViaCfProxy(url);
       if (cfData) return cfData;
       if (i === maxRetries - 1) {
-        return vnProxy.fetchJson(url, 2);
+        return vnProxy.fetchJson(url, 2, proxyOpts);
       }
       await sleep(1000 * (i + 1));
     }
@@ -223,10 +228,15 @@ class BatchCollector {
 /* ═══════════════════════ TIẾN TRÌNH CRAWL CHÍNH ═══════════════════════ */
 
 async function main() {
+  const dynCfg = await resolveDynamicApiConfig();
+  API_BASE = dynCfg.apiBase;
+  headers = { ...headers, ...dynCfg.headers };
+
   console.log("================================================================================");
   console.log("🚀 KHỞI ĐỘNG TIẾN TRÌNH BACKFILL PHIM4K -> TURSO DATABASE");
   console.log(`Loại: ${TYPE} | Từ trang: ${FROM_PAGE} | Đến trang: ${TO_PAGE || "Hết kho"}`);
   console.log(`Ghi đè (--force): ${FORCE} | Delay: ${DELAY_MS}ms | Batch size: ${BATCH_SIZE}`);
+  console.log(`API Base: ${API_BASE} (${dynCfg.source})`);
   console.log("================================================================================\n");
 
   // 1. Tải danh sách ID đã có trong DB để tránh query lại nếu không --force
@@ -284,7 +294,7 @@ async function main() {
       }
 
       const sep = listPath.includes("?") ? "&" : "?";
-      const listUrl = `https://api.phim4k.space/rest-api/v130/${listPath}${sep}page=${page}`;
+      const listUrl = `${API_BASE}${listPath}${sep}page=${page}`;
       const list = await fetchWithRetry(listUrl);
 
       if (!list || !Array.isArray(list) || list.length === 0) {
@@ -335,7 +345,7 @@ async function main() {
 
         await sleep(DELAY_MS);
 
-        const detailUrl = `https://api.phim4k.space/rest-api/v130/single_details?type=${detailType}&id=${vId}`;
+        const detailUrl = `${API_BASE}single_details?type=${detailType}&id=${vId}`;
         let d = null;
         try {
           d = await fetchWithRetry(detailUrl);

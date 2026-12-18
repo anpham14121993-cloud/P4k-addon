@@ -56,6 +56,7 @@ jobs:
         env:
           TURSO_DATABASE_URL: ${{ secrets.TURSO_DATABASE_URL }}
           TURSO_AUTH_TOKEN: ${{ secrets.TURSO_AUTH_TOKEN }}
+          CONFIG_SECRET: ${{ secrets.CONFIG_SECRET }}
           TURSO_TIMEOUT: "90000"
           TURSO_MAX_CONCURRENT: "4"
         run: |

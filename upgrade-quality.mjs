@@ -7,6 +7,7 @@
 import fs from "node:fs";
 import { tursoClient } from "./turso-http.mjs";
 import { vnProxy, IS_GH_ACTIONS } from "./vn-proxy.mjs";
+import { resolveDynamicApiConfig } from "./p4k-sync-lib.mjs";
 
 // Đọc env cục bộ nếu chạy dưới Termux/Local
 if (!process.env.TURSO_DATABASE_URL && fs.existsSync(".env.turso")) {
@@ -107,7 +108,8 @@ function episodeInfo(seasonEntry, ep) {
 
 /* ═══════════════════════ GỌI API PHIM4K CÓ RETRY ═══════════════════════ */
 
-const headers = {
+let API_BASE = "https://api.phim4k.space/rest-api/v130/";
+let headers = {
   "Accept": "application/json",
   "API-KEY": "bbbb411dea44849",
   "Authorization": "Basic " + Buffer.from("admin:").toString("base64"),
@@ -118,10 +120,12 @@ let globalCoolUntil = 0;
 
 async function fetchViaCfProxy(url) {
   try {
-    const proxyUrl = url.replace(
-      "https://api.phim4k.space/rest-api/v130/",
-      "https://phim4k-addon.notthingp.workers.dev/api-proxy/"
-    );
+    const proxyUrl = url.startsWith(API_BASE)
+      ? "https://phim4k-addon.notthingp.workers.dev/api-proxy/" + url.slice(API_BASE.length)
+      : url.replace(
+          "https://api.phim4k.space/rest-api/v130/",
+          "https://phim4k-addon.notthingp.workers.dev/api-proxy/"
+        );
     const r = await fetch(proxyUrl, { signal: AbortSignal.timeout(10000) });
     if (r.ok) {
       const data = await r.json();
@@ -132,8 +136,9 @@ async function fetchViaCfProxy(url) {
 }
 
 async function fetchWithRetry(url, maxRetries = 3) {
+  const proxyOpts = { probeUrl: `${API_BASE}movies?page=1`, headers };
   if (vnProxy.activeProxy) {
-    const data = await vnProxy.fetchJson(url, maxRetries);
+    const data = await vnProxy.fetchJson(url, maxRetries, proxyOpts);
     if (data) return data;
   }
 
@@ -157,7 +162,7 @@ async function fetchWithRetry(url, maxRetries = 3) {
         const cfData = await fetchViaCfProxy(url);
         if (cfData) return cfData;
         console.warn(`[CF Proxy] Thất bại, thử xoay Proxy VN...`);
-        return vnProxy.fetchJson(url, 2);
+        return vnProxy.fetchJson(url, 2, proxyOpts);
       }
       if (!r.ok) {
         if (r.status >= 500) { await sleep(1500 * (i + 1)); continue; }
@@ -178,7 +183,7 @@ async function fetchWithRetry(url, maxRetries = 3) {
       const cfData = await fetchViaCfProxy(url);
       if (cfData) return cfData;
       if (i === maxRetries - 1) {
-        return vnProxy.fetchJson(url, 2);
+        return vnProxy.fetchJson(url, 2, proxyOpts);
       }
       await sleep(1500 * (i + 1));
     }
@@ -224,10 +229,15 @@ class BatchCollector {
 /* ═══════════════════════ CHƯƠNG TRÌNH CHÍNH ═══════════════════════ */
 
 async function main() {
+  const dynCfg = await resolveDynamicApiConfig();
+  API_BASE = dynCfg.apiBase;
+  headers = { ...headers, ...dynCfg.headers };
+
   console.log("=============================================================================");
   console.log(">>> TUYẾN 2: ĐỒNG BỘ NÂNG CẤP CHẤT LƯỢNG (4K, REMUX, BLU-RAY) <<<");
   console.log(`Lịch chạy: 12:00 & 00:00 hàng ngày (Giờ VN) | Chế độ: ${DRY_RUN ? "DRY-RUN (chỉ đọc)" : "GHI DATABASE"}`);
   console.log(`Tùy chọn: Type=${TYPE}, Delay=${DELAY_MS}ms, Batch=${BATCH_SIZE}, Limit=${LIMIT || "Không giới hạn"}`);
+  console.log(`API Base: ${API_BASE} (${dynCfg.source})`);
   console.log("=============================================================================\n");
 
   const client = tursoClient({ url: TURSO_URL, token: TURSO_TOKEN });
@@ -272,7 +282,7 @@ async function main() {
       }
 
       await sleep(DELAY_MS);
-      const detailUrl = `https://api.phim4k.space/rest-api/v130/single_details?type=movie&id=${m.id}`;
+      const detailUrl = `${API_BASE}single_details?type=movie&id=${m.id}`;
       let d = null;
       try {
         d = await fetchWithRetry(detailUrl);
@@ -352,7 +362,7 @@ async function main() {
       }
 
       await sleep(DELAY_MS);
-      const detailUrl = `https://api.phim4k.space/rest-api/v130/single_details?type=tvseries&id=${sItem.id}`;
+      const detailUrl = `${API_BASE}single_details?type=tvseries&id=${sItem.id}`;
       let d = null;
       try {
         d = await fetchWithRetry(detailUrl);
